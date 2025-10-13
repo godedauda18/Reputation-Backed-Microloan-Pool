@@ -214,3 +214,68 @@
     defaults-count: (get-defaults-count user)
   }
 )
+
+
+(define-map reputation-delegations
+  {delegator: principal, delegatee: principal}
+  {delegated-amount: uint, timestamp: uint}
+)
+
+(define-map total-delegated-out principal uint)
+(define-map total-delegated-in principal uint)
+
+(define-constant err-insufficient-delegation (err u108))
+(define-constant err-delegation-exists (err u109))
+(define-constant err-max-delegation-reached (err u110))
+
+(define-private (get-total-delegated-out (user principal))
+  (default-to u0 (map-get? total-delegated-out user))
+)
+
+(define-private (get-total-delegated-in (user principal))
+  (default-to u0 (map-get? total-delegated-in user))
+)
+
+(define-read-only (get-effective-reputation (user principal))
+  (+ (get-reputation user) (get-total-delegated-in user))
+)
+
+(define-read-only (get-available-delegation (user principal))
+  (let ((base-rep (get-reputation user))
+        (delegated-out (get-total-delegated-out user)))
+    (if (> base-rep delegated-out)
+      (- base-rep delegated-out)
+      u0
+    )
+  )
+)
+
+(define-public (delegate-reputation (delegatee principal) (amount uint))
+  (let ((available (get-available-delegation tx-sender)))
+    (asserts! (not (is-eq tx-sender delegatee)) err-unauthorized)
+    (asserts! (>= available amount) err-insufficient-reputation)
+    (asserts! (is-none (map-get? reputation-delegations {delegator: tx-sender, delegatee: delegatee})) err-delegation-exists)
+    (asserts! (<= (get-total-delegated-in delegatee) u200) err-max-delegation-reached)
+    
+    (map-set reputation-delegations {delegator: tx-sender, delegatee: delegatee}
+      {delegated-amount: amount, timestamp: stacks-block-height})
+    (map-set total-delegated-out tx-sender (+ (get-total-delegated-out tx-sender) amount))
+    (map-set total-delegated-in delegatee (+ (get-total-delegated-in delegatee) amount))
+    (ok true)
+  )
+)
+
+(define-public (revoke-delegation (delegatee principal))
+  (let ((delegation (unwrap! (map-get? reputation-delegations {delegator: tx-sender, delegatee: delegatee}) err-not-found))
+        (delegated-amt (get delegated-amount delegation)))
+    
+    (map-delete reputation-delegations {delegator: tx-sender, delegatee: delegatee})
+    (map-set total-delegated-out tx-sender (- (get-total-delegated-out tx-sender) delegated-amt))
+    (map-set total-delegated-in delegatee (- (get-total-delegated-in delegatee) delegated-amt))
+    (ok delegated-amt)
+  )
+)
+
+(define-read-only (get-delegation (delegator principal) (delegatee principal))
+  (map-get? reputation-delegations {delegator: delegator, delegatee: delegatee})
+)
