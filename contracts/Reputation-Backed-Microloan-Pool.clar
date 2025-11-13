@@ -279,3 +279,107 @@
 (define-read-only (get-delegation (delegator principal) (delegatee principal))
   (map-get? reputation-delegations {delegator: delegator, delegatee: delegatee})
 )
+
+
+(define-map loan-installment-plans
+  uint
+  {
+    total-installments: uint,
+    installment-amount: uint,
+    interval-blocks: uint,
+    paid-installments: uint,
+    last-payment-block: uint,
+    next-due-block: uint
+  }
+)
+
+(define-map installment-payments
+  {loan-id: uint, installment-number: uint}
+  {amount: uint, paid-at-block: uint}
+)
+
+(define-constant err-installment-exists (err u111))
+(define-constant err-invalid-installment (err u112))
+(define-constant err-installment-not-found (err u113))
+(define-constant err-wrong-installment-amount (err u114))
+
+(define-read-only (get-installment-plan (loan-id uint))
+  (map-get? loan-installment-plans loan-id)
+)
+
+(define-read-only (get-installment-payment (loan-id uint) (installment-number uint))
+  (map-get? installment-payments {loan-id: loan-id, installment-number: installment-number})
+)
+
+(define-read-only (get-next-installment-due (loan-id uint))
+  (let ((plan (map-get? loan-installment-plans loan-id)))
+    (match plan
+      plan-data (some {
+        installment-number: (+ (get paid-installments plan-data) u1),
+        amount: (get installment-amount plan-data),
+        due-block: (get next-due-block plan-data)
+      })
+      none
+    )
+  )
+)
+
+(define-public (setup-installment-plan (loan-id uint) (total-installments uint) (interval-blocks uint))
+  (let ((loan (unwrap! (map-get? loans loan-id) err-not-found)))
+    (asserts! (is-eq tx-sender (get borrower loan)) err-unauthorized)
+    (asserts! (is-eq (get status loan) "active") err-loan-not-active)
+    (asserts! (is-none (map-get? loan-installment-plans loan-id)) err-installment-exists)
+    (asserts! (> total-installments u0) err-invalid-installment)
+    
+    (let ((total-due (+ (get amount loan) (/ (* (get amount loan) (get interest-rate loan)) u100)))
+          (installment-amt (/ total-due total-installments)))
+      
+      (map-set loan-installment-plans loan-id {
+        total-installments: total-installments,
+        installment-amount: installment-amt,
+        interval-blocks: interval-blocks,
+        paid-installments: u0,
+        last-payment-block: u0,
+        next-due-block: (+ stacks-block-height interval-blocks)
+      })
+      (ok installment-amt)
+    )
+  )
+)
+
+(define-public (pay-installment (loan-id uint))
+  (let ((loan (unwrap! (map-get? loans loan-id) err-not-found))
+        (plan (unwrap! (map-get? loan-installment-plans loan-id) err-installment-not-found)))
+    
+    (asserts! (is-eq tx-sender (get borrower loan)) err-unauthorized)
+    (asserts! (is-eq (get status loan) "active") err-loan-not-active)
+    (asserts! (< (get paid-installments plan) (get total-installments plan)) err-invalid-installment)
+    
+    (let ((payment-amount (get installment-amount plan))
+          (next-installment-num (+ (get paid-installments plan) u1)))
+      
+      (try! (stx-transfer? payment-amount tx-sender (as-contract tx-sender)))
+      (var-set pool-balance (+ (var-get pool-balance) payment-amount))
+      
+      (map-set installment-payments 
+        {loan-id: loan-id, installment-number: next-installment-num}
+        {amount: payment-amount, paid-at-block: stacks-block-height})
+      
+      (map-set loan-installment-plans loan-id (merge plan {
+        paid-installments: next-installment-num,
+        last-payment-block: stacks-block-height,
+        next-due-block: (+ stacks-block-height (get interval-blocks plan))
+      }))
+      
+      (if (is-eq next-installment-num (get total-installments plan))
+        (begin
+          (map-set loans loan-id (merge loan {status: "completed"}))
+          (map-set user-loans-count tx-sender (+ (get-loans-count tx-sender) u1))
+          (update-reputation tx-sender)
+          (ok {completed: true, installment: next-installment-num})
+        )
+        (ok {completed: false, installment: next-installment-num})
+      )
+    )
+  )
+)
